@@ -1,0 +1,56 @@
+// Standalone copy: the playbook fills in the three Current values.
+// Incident lookback: has this account, host or IP appeared in earlier incidents?
+// Entity and rule names arrive base64-encoded so attacker-chosen text cannot alter the query.
+let Lookback = 90d;
+let MinFalsePositives = 3;   // starting value, tune against your own data
+let CurrentIncident = 0;
+let CurrentRule = base64_decode_tostring('');
+let CurrentKeys = print E = parse_json(base64_decode_tostring('W10='))
+    | mv-expand E
+    | extend Kind = tolower(tostring(E.kind))
+    | extend Value = tolower(case(
+        Kind == 'account', tostring(E.properties.accountName),
+        Kind == 'host', tostring(E.properties.hostName),
+        Kind == 'ip', tostring(E.properties.address),
+        ''))
+    | where isnotempty(Value)
+    | distinct Kind, Value;
+let PastIncidents = SecurityIncident
+    | where TimeGenerated > ago(Lookback)
+    | summarize arg_max(TimeGenerated, Status, Classification, AlertIds) by IncidentNumber
+    | where IncidentNumber != CurrentIncident
+    | mv-expand AlertId = AlertIds to typeof(string)
+    | project IncidentNumber, Status, Classification, AlertId;
+let PastEntities = SecurityAlert
+    | where TimeGenerated > ago(Lookback)
+    | summarize arg_max(TimeGenerated, Entities, ExtendedProperties) by SystemAlertId
+    | extend PastRule = tostring(parse_json(ExtendedProperties)['Analytic Rule Name'])
+    | mv-expand E = parse_json(Entities)
+    | extend Kind = tolower(tostring(E.Type))
+    | extend Value = tolower(case(
+        Kind == 'account', tostring(E.Name),
+        Kind == 'host', tostring(E.HostName),
+        Kind == 'ip', tostring(E.Address),
+        ''))
+    | where isnotempty(Value)
+    | join kind=inner CurrentKeys on Kind, Value
+    | project SystemAlertId, PastRule, Kind, Value;
+PastIncidents
+| join kind=inner PastEntities on $left.AlertId == $right.SystemAlertId
+// A shared host alone is weak evidence. "Strong" means same rule AND same account or IP.
+| extend Strong = isnotempty(CurrentRule) and PastRule == CurrentRule and Kind in ('account', 'ip')
+| extend SafeMatch = strcat(Kind, ' ', replace_regex(Value, '[^A-Za-z0-9_.:-]', '_'))
+| summarize
+    Related = dcount(IncidentNumber),
+    StrongRelated = dcountif(IncidentNumber, Strong),
+    StrongFalsePositive = dcountif(IncidentNumber, Strong and Status == 'Closed' and Classification == 'FalsePositive'),
+    TruePositive = dcountif(IncidentNumber, Status == 'Closed' and Classification == 'TruePositive'),
+    NoVerdict = dcountif(IncidentNumber, Status != 'Closed' or Classification in ('', 'Undetermined')),
+    MatchedOn = strcat_array(make_set(SafeMatch, 10), ', '),
+    Recent = strcat_array(array_slice(array_sort_desc(make_set(IncidentNumber, 1000)), 0, 4), ', ')
+| extend Recommendation = case(
+    Related == 0, 'NO HISTORY: no earlier incident shares these entities. Triage as new.',
+    TruePositive > 0, 'REVIEW FIRST: a related incident was confirmed as a true positive.',
+    StrongFalsePositive >= MinFalsePositives and StrongFalsePositive == StrongRelated, 'POSSIBLE RECURRING FALSE POSITIVE: same rule and same account or IP. Verify before closing.',
+    'INCONCLUSIVE: related incidents exist, but their verdicts do not support a pattern.')
+| project Related, StrongRelated, StrongFalsePositive, TruePositive, NoVerdict, MatchedOn, Recent, Recommendation

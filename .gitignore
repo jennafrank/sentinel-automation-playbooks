@@ -1,0 +1,26 @@
+# Local settings and secrets
+*.local
+.env
+.env.*
+local.settings.json
+*.parameters.local.json
+secrets.json
+
+# Azure / Logic Apps tooling
+.azure/
+obj/
+bin/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Downloaded duplicates
+*(1).json
+*(1).md
+*(1).kql

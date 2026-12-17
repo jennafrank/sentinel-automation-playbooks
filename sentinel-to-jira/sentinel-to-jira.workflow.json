@@ -1,0 +1,153 @@
+{
+  "definition": {
+    "metadata": {
+      "notes": {}
+    },
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": {
+      "Microsoft_Sentinel_incident": {
+        "type": "ApiConnectionWebhook",
+        "inputs": {
+          "host": {
+            "connection": {
+              "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+            }
+          },
+          "body": {
+            "callback_url": "@listCallbackUrl()"
+          },
+          "path": "/incident-creation"
+        }
+      }
+    },
+    "actions": {
+      "Compose_Alert": {
+        "type": "Compose",
+        "description": "",
+        "inputs": "@triggerBody()?['object']?['properties']?['alerts'][0]?['properties']?['additionalData']",
+        "runAfter": {}
+      },
+      "Compose_Description": {
+        "type": "Compose",
+        "inputs": "Rule: @{coalesce(outputs('Compose_Alert')?['Analytic Rule Name'], '')}\nSignal: @{first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['Signal'], json('[\"\"]')))}\nSeverity: @{coalesce(triggerBody()?['object']?['properties']?['severity'], '')}\nIncident: @{coalesce(triggerBody()?['object']?['properties']?['incidentNumber'], '')}\n\nOBSERVED\nPrimary count: @{first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['PrimaryCount'], json('[\"\"]')))}\n@{first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityLabel'], json('[\"Entities\"]')))} (distinct): @{first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityCount'], json('[\"\"]')))}\n@{first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceLabel'], json('[\"Sources\"]')))} (distinct): @{first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceCount'], json('[\"\"]')))}\n\n@{toUpper(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityLabel'], json('[\"ENTITIES\"]'))))}\n@{join(if(or(startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[\"[]\"]'))), '[]')), '['), startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[\"[]\"]'))), '[]')), '{')), json(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[\"[]\"]'))), '[]')), array(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[\"[]\"]'))), '[]'))), ', ')}\n\n@{toUpper(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceLabel'], json('[\"SOURCES\"]'))))}\n@{join(if(or(startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[\"[]\"]'))), '[]')), '['), startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[\"[]\"]'))), '[]')), '{')), json(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[\"[]\"]'))), '[]')), array(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[\"[]\"]'))), '[]'))), ', ')}\n\nSentinel: @{coalesce(triggerBody()?['object']?['properties']?['incidentUrl'], '')}\n------------------------------\nTRIAGE\nFollow the detection playbook: PB-@{substring(outputs('Compose_Alert')?['Analytic Rule Name'], add(indexOf(outputs('Compose_Alert')?['Analytic Rule Name'], 'SOC-BUILD-'), 10))}\nSet Disposition and Triage Note while the ticket is still in New, before moving to Triage.",
+        "runAfter": {
+          "Compose_Alert": [
+            "Succeeded"
+          ]
+        }
+      },
+      "Compose_DedupKey": {
+        "type": "Compose",
+        "inputs": "@concat(substring(outputs('Compose_Alert')?['Analytic Rule Name'], add(indexOf(outputs('Compose_Alert')?['Analytic Rule Name'], 'SOC-BUILD-'), 10)), '|', formatDateTime(triggerBody()?['object']?['properties']?['firstActivityTimeUtc'], 'yyyyMMddHH'))",
+        "runAfter": {
+          "Compose_Description": [
+            "Succeeded"
+          ]
+        }
+      },
+      "Get_secret": {
+        "type": "ApiConnection",
+        "inputs": {
+          "host": {
+            "connection": {
+              "name": "@parameters('$connections')['keyvault']['connectionId']"
+            }
+          },
+          "method": "get",
+          "path": "/secrets/@{encodeURIComponent('jira-basic-auth')}/value"
+        },
+        "runAfter": {
+          "Compose_DedupKey": [
+            "Succeeded"
+          ]
+        },
+        "runtimeConfiguration": {
+          "secureData": {
+            "properties": [
+              "inputs",
+              "outputs"
+            ]
+          }
+        }
+      },
+      "HTTP": {
+        "type": "Http",
+        "inputs": {
+          "uri": "https://YOUR-SITE.atlassian.net/rest/api/2/issue",
+          "method": "POST",
+          "headers": {
+            "Authorization": "Basic @{body('Get_secret')?['value']}",
+            "Content-Type": "application/json"
+          },
+          "body": {
+            "fields": {
+              "customfield_10144": "@{triggerBody()?['object']?['properties']?['incidentNumber']}",
+              "customfield_10150": "@{triggerBody()?['object']?['properties']?['firstActivityTimeUtc']}",
+              "customfield_10151": "@{triggerBody()?['object']?['properties']?['lastActivityTimeUtc']}",
+              "customfield_10152": "@{outputs('Compose_Alert')?['Analytic Rule Name']}",
+              "customfield_10153": "@if(empty(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['Accounts'], json('[]'))), 0, int(coalesce(first(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['Accounts']), 0)))",
+              "customfield_10154": "@{concat(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityLabel'], json('[]'))), 'Entities'), ': ', join(if(or(startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[]'))), '[]')), '['), startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[]'))), '[]')), '{')), json(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[]'))), '[]')), array(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['EntityList'], json('[]'))), '[]'))), ', '), ' | ', coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceLabel'], json('[]'))), 'Sources'), ': ', join(if(or(startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[]'))), '[]')), '['), startsWith(string(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[]'))), '[]')), '{')), json(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[]'))), '[]')), array(coalesce(first(coalesce(json(coalesce(outputs('Compose_Alert')?['Custom Details'], '{}'))?['SourceList'], json('[]'))), '[]'))), ', '))}",
+              "customfield_10183": "@{substring(outputs('Compose_Alert')?['Analytic Rule Name'], add(indexOf(outputs('Compose_Alert')?['Analytic Rule Name'], 'SOC-BUILD-'), 10))}",
+              "customfield_10184": "@{last(json(coalesce(outputs('Compose_Alert')?['MitreTechniques'], '[]')))}",
+              "customfield_10186": "@{outputs('Compose_DedupKey')}",
+              "description": "@{outputs('Compose_Description')}",
+              "issuetype": {
+                "name": "Alert Case"
+              },
+              "labels": [
+                "soc-build-owned",
+                "sentinel-auto"
+              ],
+              "project": {
+                "key": "YOUR_PROJECT_KEY"
+              },
+              "summary": "@{triggerBody()?['object']?['properties']?['title']}"
+            }
+          }
+        },
+        "runAfter": {
+          "Get_secret": [
+            "Succeeded"
+          ]
+        },
+        "runtimeConfiguration": {
+          "contentTransfer": {
+            "transferMode": "Chunked"
+          },
+          "secureData": {
+            "properties": [
+              "inputs"
+            ]
+          }
+        }
+      }
+    },
+    "outputs": {},
+    "parameters": {
+      "$connections": {
+        "type": "Object",
+        "defaultValue": {}
+      }
+    }
+  },
+  "parameters": {
+    "$connections": {
+      "type": "Object",
+      "value": {
+        "azuresentinel": {
+          "id": "/subscriptions/YOUR_SUBSCRIPTION_ID/providers/Microsoft.Web/locations/YOUR_REGION/managedApis/azuresentinel",
+          "connectionId": "/subscriptions/YOUR_SUBSCRIPTION_ID/resourceGroups/YOUR_RESOURCE_GROUP/providers/Microsoft.Web/connections/azuresentinel",
+          "connectionName": "azuresentinel",
+          "connectionProperties": {}
+        },
+        "keyvault": {
+          "id": "/subscriptions/YOUR_SUBSCRIPTION_ID/providers/Microsoft.Web/locations/YOUR_REGION/managedApis/keyvault",
+          "connectionId": "/subscriptions/YOUR_SUBSCRIPTION_ID/resourceGroups/YOUR_RESOURCE_GROUP/providers/Microsoft.Web/connections/keyvault",
+          "connectionName": "keyvault",
+          "connectionProperties": {}
+        }
+      }
+    }
+  }
+}
